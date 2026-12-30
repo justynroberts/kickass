@@ -83,6 +83,22 @@ int main() {
       double far = 0; for (int t = 0; t < 8; ++t) { if (t == 4) continue; Patch q = plainSine(); q.limit = 0; q.driveType = (float) t; q.drive = 0.7f; far = std::max(far, std::abs(20 * std::log10(peakIn(hit(q, 24000), 150, 300) / peakIn(dry, 150, 300)))); }
       check(far < 2.0, "drive changes the colour of the body, not its level", far); }
 
+    // Drawn envelopes, and each layer's own drive and EQ.
+    { Patch k = named("Kick Ass"); const Curve pc = curveFromKnobs(k, true), ac = curveFromKnobs(k, false); Patch d = k; d.pitchCurve = pc; d.ampCurve = ac; d.bodyPitchDraw = d.bodyAmpDraw = 1;
+      double semis = 0, level = 0; for (int i = 0; i < 220; ++i) { const float t = (float) i * 0.001f; semis = std::max(semis, (double) std::abs(pitchSemis(d, t) - pitchSemis(k, t))); level = std::max(level, (double) std::abs(bodyAmp(d, t) - bodyAmp(k, t))); }
+      check(pc.count > 4 && ac.count > 4 && semis < 2.0 && level < 0.05, "switching Draw on starts from the envelope the knobs made", semis);
+      Patch p = plainSine(); p.bodyPitch = 24; p.bodyPitchDraw = 1; p.pitchCurve.count = 2; p.pitchCurve.x[1] = 1; p.pitchCurve.y[0] = p.pitchCurve.y[1] = 0.5f;
+      check(std::abs(hertz(hit(p), 4800, 52800) - 50 * std::pow(2.0, 1.0)) < 1.0, "a drawn pitch is the pitch played: a flat line halfway up a 24 semitone sweep is one octave up", hertz(hit(p), 4800, 52800));
+      p = plainSine(); p.limit = 0; p.bodyAmpDraw = 1; p.ampCurve.count = 3; p.ampCurve.x[1] = 0.25f; p.ampCurve.y[1] = 1; p.ampCurve.x[2] = 1; const auto s = hit(p, 144000);   // the body is 2.3 s long: up over the first quarter, down over the rest
+      check(peakIn(s, 0, 60) < 0.2 && peakIn(s, 520, 640) > 0.75 && peakIn(s, 1700, 1800) < 0.35 && peakIn(s, 2400, 2900) < 1e-3, "a drawn level is the level played", peakIn(s, 520, 640));
+      p.ampCurve.bend[1] = 1; check(peakIn(hit(p, 144000), 900, 1000) < 0.5 * peakIn(s, 900, 1000), "bending a line changes how soon it gets there", peakIn(hit(p, 144000), 900, 1000) / peakIn(s, 900, 1000));
+      Patch c; c.bodyOn = 0; c.drive = 0; c.punch = 0; const auto click = hit(c, 4800); c.bodyDrive = 1; c.bodyEqLow = 12; c.noiseDrive = 1; const auto same = hit(c, 4800);
+      double d1 = 0; for (size_t i = 0; i < click.size(); ++i) d1 = std::max(d1, (double) std::abs(click[i] - same[i])); check(d1 == 0, "one layer's drive and EQ leave the other layers alone", d1);
+      p = plainSine(); p.limit = 0; p.bodyDecay = 600; p.bodyHold = 0; p.bodyCurve = 0.5f; const auto plain = hit(p, 48000); p.bodyDrive = 0.8f; const auto driven = hit(p, 48000);
+      check(peakIn(driven, 300, 400) > 1.5 * peakIn(plain, 300, 400) && std::abs(peak(driven) - peak(plain)) < 0.03, "a layer's drive thickens its tail and leaves its peak where it was", peakIn(driven, 300, 400) / peakIn(plain, 300, 400));
+      p = plainSine(); p.limit = 0; const double flat = peakIn(hit(p, 24000), 150, 300); p.bodyEqLow = 6; const double up = peakIn(hit(p, 24000), 150, 300); p.bodyEqLow = 0; p.bodyEqHigh = 12; const double top = peakIn(hit(p, 24000), 150, 300);
+      check(up > flat * 1.5 && std::abs(top - flat) < 0.03 * flat, "a layer's low EQ lifts a 50 Hz body and its high EQ does not", up / flat); }
+
     { Patch p; p.bodyOn = 0; p.clickType = 0; p.clickDecay = 1; p.clickLevel = 0; p.clickSweep = 0; p.drive = 0; const auto s = hit(p, 4800);
       size_t at = 0; for (size_t i = 0; i < s.size(); ++i) if (std::abs(s[i]) > std::abs(s[at])) at = i;
       check(std::abs((int) at - kLatency) <= 1, "the delay through the drive stage is the one reported", (double) at); }

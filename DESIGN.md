@@ -5,7 +5,7 @@
   sample A `#32d74b`, sample B `#66d4cf`. The chain's knobs are plain text colour.
 - **Typeface:** Atkinson Hyperlegible (SIL OFL, in `assets/fonts` with its licence), regular and bold. Nothing under 12 px at
   the design size.
-- **Layout:** one fixed 1312 x 644 panel, scaled as a whole from 70% to 160%. A header (name, preset arrows and menu, Vary, Play,
+- **Layout:** one fixed 1312 x 742 panel, scaled as a whole from 70% to 160%. A header (name, preset arrows and menu, Vary, Play,
   the `i` button), the kick display, five layer panels side by side so every layer is visible at once, and one strip for the
   chain in the order the sound goes through it: filter, drive, dynamics, EQ, output.
 - **The one recognisable idea:** the kick is drawn by the engine that plays it. Each layer's outline is in its colour over the

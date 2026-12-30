@@ -38,7 +38,15 @@ public:
 
     float value(const juce::String& id) const { return apvts.getRawParameterValue(id)->load(); }
     void setValue(const juce::String& id, float plain);
-    kickass::Patch patch() const;
+    kickass::Patch patch() const;                               // message thread: the knobs and the drawn envelopes
+
+    // The drawn envelopes: 0 is the body's pitch, 1 its level. Message thread.
+    kickass::Curve curve(int which) const { const juce::SpinLock::ScopedLockType l(curveLock); return curves[which]; }
+    void setCurve(int which, const kickass::Curve&);
+
+    // The kick as it is now, as a WAV file to drag into a project. Kept in Music/KickAss, named by what is in it, so a file
+    // a project already uses is never written over with a different kick. An empty file and a reason if it could not be made.
+    juce::File exportWav(juce::String& why);
     void audition() { hitNow = true; }
     void vary(float amount, juce::int64 seed = 0);              // nudges every setting that can be heard, for a near relation of this kick
 
@@ -61,6 +69,9 @@ private:
     std::array<std::atomic<float>*, (size_t) kickass::kNumParams> raw {};
     std::atomic<int> program { 0 }, pending { 0 };
     std::atomic<bool> hitNow { false };
+
+    mutable juce::SpinLock curveLock;                                   // held only to copy a curve; the audio thread tries it and never waits
+    kickass::Curve curves[2], heard[2];                         // heard: the audio thread's own copy
 
     juce::CriticalSection sampleLock;                           // never taken on the audio thread
     std::shared_ptr<const LoadedSample> slots[2];

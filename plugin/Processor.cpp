@@ -65,13 +65,37 @@ KickAssProcessor::KickAssProcessor()
 
 bool KickAssProcessor::isBusesLayoutSupported(const BusesLayout& l) const { return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo() && l.getMainInputChannelSet().isDisabled(); }
 
-Patch KickAssProcessor::patch() const { Patch p; for (int i = 0; i < kNumParams; ++i) p.*kParams[i].field = raw[(size_t) i]->load(); return p; }
+Patch KickAssProcessor::patch() const {
+    Patch p; for (int i = 0; i < kNumParams; ++i) p.*kParams[i].field = raw[(size_t) i]->load();
+    const juce::SpinLock::ScopedLockType l(curveLock); p.pitchCurve = curves[0]; p.ampCurve = curves[1]; return p;
+}
+void KickAssProcessor::setCurve(int which, const Curve& c) {
+    if (which < 0 || which > 1) return;
+    const juce::SpinLock::ScopedLockType l(curveLock); curves[which] = c;
+}
+
+// A curve in the session: "x,y,bend;x,y,bend". Anything that is not a sane curve reads as none.
+static juce::String curveText(const Curve& c) { juce::String t; for (int i = 0; i < c.count; ++i) t << (i ? ";" : "") << juce::String(c.x[i], 5) << "," << juce::String(c.y[i], 5) << "," << juce::String(c.bend[i], 4); return t; }
+static Curve curveFrom(const juce::String& text) {
+    Curve c; juce::StringArray points; points.addTokens(text, ";", "");
+    if (points.size() < 2 || points.size() > Curve::kMax) return {};
+    for (const auto& pt : points) {
+        juce::StringArray n; n.addTokens(pt, ",", ""); if (n.size() != 3) return {};
+        const float x = n[0].getFloatValue(), y = n[1].getFloatValue(), b = n[2].getFloatValue();
+        if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1 && b >= -1 && b <= 1) || (c.count > 0 && x < c.x[c.count - 1])) return {};
+        c.x[c.count] = x; c.y[c.count] = y; c.bend[c.count] = b; ++c.count;
+    }
+    return c;
+}
 
 void KickAssProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
     juce::ScopedNoDenormals noDenormals;
     const int total = buffer.getNumSamples();
     if (buffer.getNumChannels() < 2 || total == 0) return;
-    engine.set(patch(), live[0].load(), live[1].load());
+    Patch p; for (int i = 0; i < kNumParams; ++i) p.*kParams[i].field = raw[(size_t) i]->load();
+    { const juce::SpinLock::ScopedTryLockType l(curveLock); if (l.isLocked()) { heard[0] = curves[0]; heard[1] = curves[1]; } }     // busy for a moment: keep the last ones
+    p.pitchCurve = heard[0]; p.ampCurve = heard[1];
+    engine.set(p, live[0].load(), live[1].load());
     if (hitNow.exchange(false)) engine.noteOn(36, 100.0f / 127.0f);
 
     // Notes land on their own sample, not at the start of the block.
@@ -115,6 +139,7 @@ void KickAssProcessor::loadPreset(int i) {
     if (!juce::isPositiveAndBelow(i, getNumPrograms())) return;
     program = i; const auto& p = presets()[(size_t) i];
     for (const auto& k : kParams) setValue(k.id, p.patch.*k.field);
+    setCurve(0, p.patch.pitchCurve); setCurve(1, p.patch.ampCurve);
     if (*p.sampleA) setSample(0, juce::String("builtin:") + p.sampleA);       // a preset that uses no sample leaves the slot as it was
     if (*p.sampleB) setSample(1, juce::String("builtin:") + p.sampleB);
     updateHostDisplay(ChangeDetails().withProgramChanged(true));
@@ -191,6 +216,7 @@ bool KickAssProcessor::setSample(int slot, const juce::String& ref) {
 void KickAssProcessor::getStateInformation(juce::MemoryBlock& out) {
     auto state = apvts.copyState();
     state.setProperty("version", 1, nullptr); state.setProperty("program", program.load(), nullptr); state.setProperty("editorWidth", editorWidth.load(), nullptr);
+    state.setProperty("pitchCurve", curveText(curve(0)), nullptr); state.setProperty("ampCurve", curveText(curve(1)), nullptr);
     for (int k = 0; k < 2; ++k) {
         const auto s = sample(k); const juce::String key = k == 0 ? "sampleA" : "sampleB";
         state.setProperty(key, s != nullptr ? s->ref : juce::String(), nullptr);
@@ -205,6 +231,7 @@ void KickAssProcessor::setStateInformation(const void* data, int size) {
     auto state = juce::ValueTree::fromXml(*xml);
     program = juce::jlimit(0, getNumPrograms() - 1, (int) state.getProperty("program", 0));
     editorWidth = juce::jlimit(920, 2100, (int) state.getProperty("editorWidth", 1312));
+    setCurve(0, curveFrom(state.getProperty("pitchCurve").toString())); setCurve(1, curveFrom(state.getProperty("ampCurve").toString()));   // none in an older session
     for (int k = 0; k < 2; ++k) {
         const juce::String key = k == 0 ? "sampleA" : "sampleB";
         if (!state.hasProperty(key)) continue;                           // a session from before samples were saved keeps what is loaded
@@ -218,6 +245,35 @@ void KickAssProcessor::setStateInformation(const void* data, int size) {
     }
     state.removeProperty("sampleAData", nullptr); state.removeProperty("sampleBData", nullptr);
     apvts.replaceState(state);
+}
+
+// --- A WAV of the kick ---
+
+juce::File KickAssProcessor::exportWav(juce::String& why) {
+    const double rate = getSampleRate() >= 8000 ? getSampleRate() : 48000.0; const Patch p = patch(); const auto a = sample(0), b = sample(1);
+    Engine e; e.prepare(rate); e.set(p, a.get(), b.get()); e.noteOn(36, 1.0f);
+    const int count = (int) ((hitSeconds(p, a.get(), b.get()) + 0.1f) * rate) + kLatency; std::vector<float> left((size_t) count), right((size_t) count);
+    e.process(left.data(), right.data(), count);
+    left.erase(left.begin(), left.begin() + kLatency);                                  // the engine's own delay is not part of the kick
+    size_t end = left.size(); while (end > 0 && std::abs(left[end - 1]) < 1e-4f) --end;
+    left.resize(juce::jmin(left.size(), end + (size_t) (rate * 0.005)));
+    if (end == 0) { why = "There is no sound to export: every layer is off or silent."; return {}; }
+    const int fade = juce::jmin((int) left.size(), (int) (rate * 0.003)); for (int i = 0; i < fade; ++i) left[left.size() - 1 - (size_t) i] *= (float) i / (float) fade;
+
+    juce::uint64 hash = 1469598103934665603ull; for (float x : left) { juce::uint32 bits; std::memcpy(&bits, &x, 4); hash = (hash ^ bits) * 1099511628211ull; }
+    const juce::String name = juce::File::createLegalFileName(getProgramName(program)) + " " + juce::String::toHexString((juce::int64) (hash & 0xffffff)).paddedLeft('0', 6) + ".wav";
+    for (const auto& folder : { juce::File::getSpecialLocation(juce::File::userMusicDirectory).getChildFile("KickAss"), juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("KickAss") }) {
+        if (!folder.createDirectory()) continue;
+        const auto file = folder.getChildFile(name); if (file.existsAsFile() && file.getSize() > 44) return file;     // the same kick, already there
+        juce::WavAudioFormat wav; auto stream = std::make_unique<juce::FileOutputStream>(file);
+        if (!stream->openedOk()) continue;
+        if (auto w = std::unique_ptr<juce::AudioFormatWriter>(wav.createWriterFor(stream.get(), rate, 1, 24, {}, 0))) {
+            stream.release(); const float* d = left.data(); const bool ok = w->writeFromFloatArrays(&d, 1, (int) left.size()); w.reset();
+            if (ok) return file;
+        }
+        file.deleteFile();
+    }
+    why = "The WAV could not be written to the Music folder or the temporary folder."; return {};
 }
 
 juce::AudioProcessorEditor* KickAssProcessor::createEditor() { return new KickAssEditor(*this); }

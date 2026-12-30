@@ -27,7 +27,9 @@ struct Sample { std::vector<float> data; double rate = 48000; };   // mono
 // How far above its tuned pitch the body is, in semitones, this long after the hit. Two falls added together: the main one,
 // done by the sweep time, and a snap on top that is over in a millisecond or two. Hang keeps the main fall up high for a
 // while before it drops, which is where the knock of a club kick comes from; at nothing it is a plain exponential fall.
+inline float bodyLength(const Patch& p) { return std::max(0.01f, (p.bodyAttack + p.bodyHold + p.bodyDecay) * 0.001f); }
 inline float pitchSemis(const Patch& p, float seconds) {
+    if (p.bodyPitchDraw > 0.5f && p.pitchCurve.count > 1) return p.bodyPitch * p.pitchCurve.at(seconds / bodyLength(p));    // drawn: the Sweep knob is the top of the graph
     const float time = std::max(0.0015f, p.bodyPitchTime * 0.001f), fast = 0.0006f + time / 150.0f;
     float x = seconds / time; if (p.bodyPitchHang > 0.001f) x = std::pow(x, 1.0f + 1.5f * p.bodyPitchHang);
     return p.bodyPitch * ((1.0f - p.bodySnap) * std::exp(-3.0f * x) + p.bodySnap * std::exp(-seconds / fast));
@@ -36,11 +38,31 @@ inline float pitchHz(const Patch& p, float seconds, float ratio = 1.0f) {
     return p.bodyTune * ratio * std::exp2(pitchSemis(p, seconds) / 12.0f);
 }
 inline float bodyAmp(const Patch& p, float seconds) {
+    if (p.bodyAmpDraw > 0.5f && p.ampCurve.count > 1) { const float u = seconds / bodyLength(p); return u >= 1 ? 0.0f : p.ampCurve.at(u); }
     const float a = p.bodyAttack * 0.001f, h = p.bodyHold * 0.001f, d = p.bodyDecay * 0.001f;
     if (seconds < a) return seconds / a;
     const float x = 1.0f - (seconds - a - h) / d;
     if (x >= 1) return 1; if (x <= 0) return 0;
     return std::pow(x, 1.0f + p.bodyCurve * 5.0f);
+}
+// The knobs' envelope as a drawn one, so that switching Draw on starts from the kick already there.
+inline Curve curveFromKnobs(Patch p, bool pitch) {
+    p.bodyPitchDraw = p.bodyAmpDraw = 0; Curve c; const float length = bodyLength(p);
+    auto add = [&](float u, float v) { if (c.count < Curve::kMax && (c.count == 0 || u > c.x[c.count - 1] + 1e-4f)) { c.x[c.count] = u; c.y[c.count] = std::min(1.0f, std::max(0.0f, v)); ++c.count; } };
+    if (pitch) {        // close together over the first hundredth of a second, where the snap is, then spread out
+        auto at = [&](float u) { add(u, p.bodyPitch > 0.01f ? pitchSemis(p, u * length) / p.bodyPitch : 0.0f); };
+        const float early = std::min(0.3f, 0.009f / length);
+        for (float ms : { 0.0f, 0.6f, 1.3f, 2.2f, 3.5f, 5.5f, 9.0f }) at(early * ms / 9.0f);
+        for (int k = 1; k <= 8; ++k) at(early + (1.0f - early) * std::pow((float) k / 8.0f, 1.6f));
+        c.x[c.count - 1] = 1; c.y[c.count - 1] = 0;
+    }
+    else {
+        const float a = p.bodyAttack * 0.001f / length, h = (p.bodyAttack + p.bodyHold) * 0.001f / length;
+        if (a > 0.002f) add(0, 0); add(a, 1); add(h, 1);
+        for (int k = 1; k <= 8; ++k) { const float u = h + (1.0f - h) * (float) k / 8.0f; add(u, k == 8 ? 0.0f : bodyAmp(p, u * length)); }
+        c.x[c.count - 1] = 1; c.y[c.count - 1] = 0;
+    }
+    c.x[0] = 0; return c;
 }
 // How long a hit lasts, for the window's time axis.
 inline float hitSeconds(const Patch& p, const Sample* a, const Sample* b) {
@@ -143,7 +165,7 @@ private:
         bool active = false; int note = 36; uint64_t started = 0;
         float level = 1, ratio = 1, fade = 1, fadeStep = 0; double t = 0;
         double phase = 0, subPhase = 0, clickPhase = 0; uint32_t rng = 0x9E3779B9u;
-        Svf bodyLow, clickBand, clickLow, noiseHigh, noiseLow;
+        Svf bodyLow, clickBand, clickLow, noiseHigh, noiseLow; float eqState[5][2][2] = {};
         struct Layer { const Sample* src = nullptr; double pos = 0, step = 1; bool done = true, fadeIn = false; Svf high, low; } smp[2];
     };
 
@@ -169,6 +191,16 @@ private:
         for (const auto& p : kParams) {
             float& v = now.*p.field; const float goal = target.*p.field;
             if (p.kind == Kind::Toggle || p.kind == Kind::Choice) v = goal; else v += (goal - v) * ease;
+        }
+        now.pitchCurve = target.pitchCurve; now.ampCurve = target.ampCurve;
+
+        // Each layer's own drive and two-band EQ, before its level.
+        const float ld[5] = { now.bodyDrive, now.clickDrive, now.noiseDrive, now.sampADrive, now.sampBDrive };
+        const float lo[5] = { now.bodyEqLow, now.clickEqLow, now.noiseEqLow, now.sampAEqLow, now.sampBEqLow }, hi[5] = { now.bodyEqHigh, now.clickEqHigh, now.noiseEqHigh, now.sampAEqHigh, now.sampBEqHigh };
+        for (int k = 0; k < 5; ++k) {
+            layerGain[k] = 1.0f + 24.0f * ld[k] * ld[k]; layerNorm[k] = 1.0f / std::tanh(layerGain[k]); layerWet[k] = std::min(1.0f, ld[k] * 20.0f);
+            layerEqOn[k][0] = std::abs(lo[k]) > 0.05f; layerEqOn[k][1] = std::abs(hi[k]) > 0.05f;
+            if (layerEqOn[k][0]) shelf(layerEq[k][0], 120.0f, lo[k], false); if (layerEqOn[k][1]) shelf(layerEq[k][1], 3000.0f, hi[k], true);
         }
         for (int k = 0; k < 6; ++k) { const float next = gain[k] + (gainGoal(k) - gain[k]) * ease; gainStep[k] = (next - gain[k]) / 16.0f; }
 
@@ -226,7 +258,7 @@ private:
 
         if (gain[0] != 0 || gainStep[0] != 0) {
             const float amp = bodyAmp(now, sec);
-            if (amp > 0 || sec < (now.bodyAttack + now.bodyHold) * 0.001f + 0.001f) {
+            if (amp > 0 || sec < (now.bodyAmpDraw > 0.5f ? bodyLength(now) : (now.bodyAttack + now.bodyHold) * 0.001f) + 0.001f) {
                 alive = true;
                 const float hz = std::min(pitchHz(now, sec, v.ratio), rate * 0.45f);
                 const float ph = (float) v.phase * kTwoPi + bodyStart; float s;
@@ -239,7 +271,7 @@ private:
                 if (shapeMix > 0) s += (std::tanh(s * shapeGain) * shapeNorm - s) * shapeMix;
                 if (now.bodySub > 0.001f) s += now.bodySub * std::sin((float) v.subPhase * kTwoPi + bodyStart * 0.5f);
                 if (now.bodyTone < 19000.0f) s = v.bodyLow.lowPass(s, bodyLowG);
-                part[0] = s * amp * gain[0];
+                part[0] = layerFx(v, 0, s * amp) * gain[0];
                 v.phase += hz * inv; v.phase -= std::floor(v.phase); v.subPhase += 0.5 * hz * inv; v.subPhase -= std::floor(v.subPhase);
             }
         }
@@ -260,7 +292,7 @@ private:
             }
             v.clickPhase += std::min(hz, rate * 0.45f) * inv; v.clickPhase -= std::floor(v.clickPhase);
             s *= e; if (now.clickCut < 19000.0f) s = v.clickLow.lowPass(s, clickLowG);
-            part[1] = s * gain[1];
+            part[1] = layerFx(v, 1, s) * gain[1];
         }
 
         if (gain[2] != 0 || gainStep[2] != 0) {
@@ -268,7 +300,7 @@ private:
             if (x > 0) {
                 alive = true;
                 const float e = sec < a ? sec / a : x * x * x;
-                part[2] = v.noiseLow.lowPass(v.noiseHigh.highPass(white(v.rng), noiseHighG), noiseLowG) * 0.7f * e * gain[2];
+                part[2] = layerFx(v, 2, v.noiseLow.lowPass(v.noiseHigh.highPass(white(v.rng), noiseHighG), noiseLowG) * 0.7f * e) * gain[2];
             }
         }
 
@@ -283,7 +315,7 @@ private:
             float x = ((c3 * fr + c2) * fr + c1) * fr + y1;
             x = s.high.highPass(x, sampHighG[k]); if (sampCut[k]) x = s.low.lowPass(x, sampLowG[k]);
             float e = 1.0f - u * u * (3.0f - 2.0f * u); if (s.fadeIn) e *= std::min(1.0f, sec * 1000.0f);
-            part[3 + k] = x * e * gain[3 + k];
+            part[3 + k] = layerFx(v, 3 + k, x * e) * gain[3 + k];
             s.pos += s.step * sampTune[k];
         }
 
@@ -292,6 +324,13 @@ private:
         float sum = 0; const float g = v.level * v.fade;
         for (int k = 0; k < 5; ++k) { layers[(size_t) k] += part[k] * g; sum += part[k]; }
         return sum * g;
+    }
+
+    // One layer's drive (a warm shape that leaves a full-level peak where it was, so it thickens the quiet parts) and EQ.
+    float layerFx(Voice& v, int k, float x) {
+        if (layerWet[k] > 0) x += (std::tanh(x * layerGain[k]) * layerNorm[k] - x) * layerWet[k];
+        for (int b = 0; b < 2; ++b) if (layerEqOn[k][b]) { const auto& c = layerEq[k][b]; float* z = v.eqState[k][b]; const float y = c.b0 * x + z[0]; z[0] = c.b1 * x - c.a1 * y + z[1]; z[1] = c.b2 * x - c.a2 * y; x = y; }
+        return x;
     }
 
     float filter(float x) {
@@ -370,6 +409,7 @@ private:
     int crushHold = 1, crushCount = 0;
     float punchAmount = 0, glueDb = 0, glueThreshold = 0, glueMakeUp = 1, glueUp = 0, glueDown = 0;
     std::array<Biquad, 3> eq {};
+    Biquad layerEq[5][2]; bool layerEqOn[5][2] = {}; float layerGain[5] = { 1, 1, 1, 1, 1 }, layerNorm[5] = { 1, 1, 1, 1, 1 }, layerWet[5] = {};
 };
 
 } // namespace kickass

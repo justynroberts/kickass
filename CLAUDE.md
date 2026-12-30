@@ -49,13 +49,21 @@ After installing an Audio Unit: `codesign --force --sign - ~/Library/Audio/Plug-
   resets to. Keep the body and click defaults equal to preset 0.
 - **`pitchSemis`, `bodyAmp`, `hitSeconds`** at the top of `Engine.h` are shared by the voice and the window. The display runs a
   real `Engine` and reads `Engine::layers`, so the picture cannot disagree with the sound. Keep it that way.
+- **Drawn envelopes** (`Curve` in `Params.h`): up to 16 points with a bend per line, carried in `Patch` beside the
+  parameters, not as host parameters. `pitchSemis` and `bodyAmp` use them when `bodyPitchDraw` / `bodyAmpDraw` are on; across is
+  0 to 1 over attack + hold + decay, and for pitch up is 0 to 1 of the Sweep knob. The processor keeps them behind a spin lock
+  the audio thread only tries, saves them as text in the session, and the window seeds one from `curveFromKnobs` the first
+  time Draw goes on. The display edits them (`Display::mouseDrag`); its pitch graph is square-root time.
+- **Per-layer drive and EQ** (`Engine::layerFx`) run per voice before each layer's level; coefficients are shared, state is per voice.
+- **Drag WAV** (`Processor::exportWav`): renders with its own engine at full velocity into `~/Music/KickAss`, named by a hash
+  of the audio, so an exported file is never overwritten with a different kick.
 - **`core/Presets.h`** builds presets with a small fluent helper (`make::P`). Add at the end: hosts save the position. A preset
   names up to two built-in samples; one that names none leaves the slots as they were. `core/PresetTrims.h` is generated.
 - **Samples** (`Processor::setSample`): a slot holds `builtin:<id>` (FLAC in `assets/samples`, compiled in as binary data) or
   `file:<path>`. The audio thread reads a raw pointer; replaced samples wait in `retired` for five seconds before being freed,
   and the engine drops any voice whose sample pointer changed. A user's file is copied into the session (exact samples,
   gzip), so it survives the file moving. A refused file changes nothing and says why in the display.
-- **Window**: one fixed 1312 x 644 layout scaled as a whole. Every control is a direct child of `Content` with a title and
+- **Window**: one fixed 1312 x 742 layout scaled as a whole. Every control is a direct child of `Content` with a title and
   keyboard focus (a test checks this). Panels and labels are painted, not components.
 
 ## Rules that are easy to break

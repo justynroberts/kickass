@@ -13,6 +13,10 @@ VST3, Audio Unit and standalone.
   polarity. Your own file is kept in the session.
 - **Chain**: five filters with a sweep, eight drive shapes at twice the sample rate with tone and mix, punch, glue, three-band
   EQ and a soft limit.
+- **Draw pitch** and **Draw level** turn the body's envelopes into points on the display: drag a point, drag a line to bend
+  it, double-click a line for a new point or a point to remove it. They start from the envelope the knobs made.
+- Every layer has its own **Drive** and two-band **EQ** before the shared chain, so the body can be driven and the click left clean.
+- **Drag WAV**: drag the kick out of the window into a project or a folder. Files are kept in `Music/KickAss`.
 - 105 presets in thirteen groups, the first of them Club, and **Vary**, which makes a near relation of the kick that is loaded.
 - Any key plays the kick. **Key track** plays it at the key's pitch (C1 is as tuned), and **Gate** ends it when the key comes up,
   for bass lines.
